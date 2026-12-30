@@ -4,6 +4,10 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -82,7 +86,7 @@ public final class MediaOverlay {
 
     // window
     private FrameLayout panel;
-    private TextView fab;
+    private Icon fab;
     private int px, py, pw, ph, fx, fy;
     private boolean visible;
 
@@ -102,7 +106,8 @@ public final class MediaOverlay {
     private boolean prepared;
     private boolean userSeeking;
     private int audioIndex = -1;
-    private TextView nowPlaying, btnPlay;
+    private TextView nowPlaying;
+    private Icon btnPlay;
     private SeekBar seek, volSeek;
     private EditText urlBox;
 
@@ -130,7 +135,8 @@ public final class MediaOverlay {
     private int vIndex = -1;
     private int pendingVideo = -1;
     private int vW, vH;
-    private TextView videoTitle, vPlay, vTime;
+    private TextView videoTitle, vTime;
+    private Icon vPlay;
     private SeekBar vSeek;
 
     private MediaOverlay(Activity a) {
@@ -153,6 +159,16 @@ public final class MediaOverlay {
         t.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
         t.setPadding(dp(8), 0, dp(8), 0);
         return t;
+    }
+
+    private Icon iconButton(int type) {
+        Icon i = new Icon(act, type);
+        i.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        return i;
+    }
+
+    private void setPlayIcon(Icon v, boolean playing) {
+        v.setType(playing ? Icon.PAUSE : Icon.PLAY);
     }
 
     private EditText input(String hint) {
@@ -225,14 +241,14 @@ public final class MediaOverlay {
         bar.setBackgroundColor(0xFF2B2B2B);
         col.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
 
-        TextView grip = button("\u2261");
+        Icon grip = iconButton(Icon.GRIP);
         tabAudio = button("Audio");
         tabVideo = button("Video");
         tabImages = button("Images");
         tabAudio.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         tabVideo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         tabImages.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        TextView hide = button("X");
+        Icon hide = iconButton(Icon.CLOSE);
         bar.addView(grip);
         bar.addView(tabAudio);
         bar.addView(tabVideo);
@@ -248,7 +264,7 @@ public final class MediaOverlay {
         col.addView(folderRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
         folderBox = input("Folder path");
         folderBox.setText(folder);
-        TextView scanBtn = button("Scan");
+        Icon scanBtn = iconButton(Icon.REFRESH);
         folderRow.addView(folderBox, new LinearLayout.LayoutParams(0, dp(32), 1f));
         folderRow.addView(scanBtn);
 
@@ -273,10 +289,7 @@ public final class MediaOverlay {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- resize handle ----
-        TextView handle = new TextView(act);
-        handle.setText("\u25E2");
-        handle.setGravity(Gravity.CENTER);
-        handle.setTextColor(Color.WHITE);
+        Icon handle = new Icon(act, Icon.RESIZE);
         GradientDrawable hbg = new GradientDrawable();
         hbg.setColor(0x88000000);
         hbg.setCornerRadius(dp(6));
@@ -360,11 +373,7 @@ public final class MediaOverlay {
         });
 
         // ---- floating button ----
-        fab = new TextView(act);
-        fab.setText("MEDIA");
-        fab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-        fab.setGravity(Gravity.CENTER);
-        fab.setTextColor(Color.WHITE);
+        fab = new Icon(act, Icon.MEDIA);
         GradientDrawable fbg = new GradientDrawable();
         fbg.setShape(GradientDrawable.OVAL);
         fbg.setColor(0xCC8E44AD);
@@ -457,10 +466,10 @@ public final class MediaOverlay {
         row.setGravity(Gravity.CENTER_VERTICAL);
         controls.addView(row);
 
-        TextView prev = button("|<");
-        btnPlay = button(">");
-        TextView next = button(">|");
-        TextView volLabel = button("Vol");
+        Icon prev = iconButton(Icon.PREV);
+        btnPlay = iconButton(Icon.PLAY);
+        Icon next = iconButton(Icon.NEXT);
+        Icon volLabel = iconButton(Icon.VOL);
         volSeek = new SeekBar(act);
         volSeek.setMax(100);
         volSeek.setProgress(prefs.getInt("vol", 70));
@@ -490,7 +499,7 @@ public final class MediaOverlay {
         urlRow.setGravity(Gravity.CENTER_VERTICAL);
         controls.addView(urlRow);
         urlBox = input("Audio URL (.mp3 / .ogg ...)");
-        TextView urlGo = button("URL");
+        Icon urlGo = iconButton(Icon.GO);
         urlRow.addView(urlBox, new LinearLayout.LayoutParams(0, dp(32), 1f));
         urlRow.addView(urlGo);
         urlGo.setOnClickListener(new View.OnClickListener() {
@@ -532,9 +541,9 @@ public final class MediaOverlay {
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setGravity(Gravity.CENTER_VERTICAL);
         nav.setBackgroundColor(0xAA000000);
-        TextView prev = button("<");
-        TextView next = button(">");
-        TextView back = button("List");
+        Icon prev = iconButton(Icon.PREV);
+        Icon next = iconButton(Icon.NEXT);
+        Icon back = iconButton(Icon.LIST);
         imageTitle = new TextView(act);
         imageTitle.setTextColor(Color.WHITE);
         imageTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -714,7 +723,7 @@ public final class MediaOverlay {
         pauseVideo();
         releasePlayer();
         nowPlaying.setText("Loading: " + title);
-        btnPlay.setText(">");
+        setPlayIcon(btnPlay, false);
         try {
             final MediaPlayer mp = new MediaPlayer();
             player = mp;
@@ -733,7 +742,7 @@ public final class MediaOverlay {
                     applyVolume();
                     m.start();
                     nowPlaying.setText(shown);
-                    btnPlay.setText("II");
+                    setPlayIcon(btnPlay, true);
                     updateFab();
                 }
             });
@@ -742,14 +751,14 @@ public final class MediaOverlay {
                 public void onCompletion(MediaPlayer m) {
                     if (m != player) return;
                     if (!audioFiles.isEmpty() && audioIndex >= 0) stepAudio(1);
-                    else { btnPlay.setText(">"); updateFab(); }
+                    else { setPlayIcon(btnPlay, false); updateFab(); }
                 }
             });
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
                 public boolean onError(MediaPlayer m, int what, int extra) {
                     nowPlaying.setText("Cannot play this file");
-                    btnPlay.setText(">");
+                    setPlayIcon(btnPlay, false);
                     prepared = false;
                     updateFab();
                     return true;
@@ -786,11 +795,11 @@ public final class MediaOverlay {
         try {
             if (player.isPlaying()) {
                 player.pause();
-                btnPlay.setText(">");
+                setPlayIcon(btnPlay, false);
             } else {
                 pauseVideo();
                 player.start();
-                btnPlay.setText("II");
+                setPlayIcon(btnPlay, true);
             }
         } catch (Throwable ignored) { }
         updateFab();
@@ -808,8 +817,7 @@ public final class MediaOverlay {
     private void updateFab() {
         boolean playing = false;
         try { playing = player != null && prepared && player.isPlaying(); } catch (Throwable ignored) { }
-        fab.setText(playing ? "\u266A" : "MEDIA");
-        fab.setTextSize(TypedValue.COMPLEX_UNIT_SP, playing ? 18 : 9);
+        fab.setType(playing ? Icon.NOTE : Icon.MEDIA);
     }
 
     private void startTicker() {
@@ -931,9 +939,9 @@ public final class MediaOverlay {
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setGravity(Gravity.CENTER_VERTICAL);
         nav.setBackgroundColor(0xAA000000);
-        TextView prev = button("<");
-        TextView next = button(">");
-        TextView back = button("List");
+        Icon prev = iconButton(Icon.PREV);
+        Icon next = iconButton(Icon.NEXT);
+        Icon back = iconButton(Icon.LIST);
         videoTitle = new TextView(act);
         videoTitle.setTextColor(Color.WHITE);
         videoTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -952,7 +960,7 @@ public final class MediaOverlay {
         ctl.setOrientation(LinearLayout.HORIZONTAL);
         ctl.setGravity(Gravity.CENTER_VERTICAL);
         ctl.setBackgroundColor(0xAA000000);
-        vPlay = button(">");
+        vPlay = iconButton(Icon.PLAY);
         vSeek = new SeekBar(act);
         vTime = new TextView(act);
         vTime.setTextColor(Color.WHITE);
@@ -1007,7 +1015,7 @@ public final class MediaOverlay {
         vIndex = i;
         File f = videoFiles.get(i);
         videoTitle.setText(f.getName() + "  (" + (i + 1) + "/" + videoFiles.size() + ")");
-        vPlay.setText(">");
+        setPlayIcon(vPlay, false);
         vSeek.setProgress(0);
         vW = 0;
         vH = 0;
@@ -1039,7 +1047,7 @@ public final class MediaOverlay {
                     fitVideo();
                     applyVolume();
                     m.start();
-                    vPlay.setText("II");
+                    setPlayIcon(vPlay, true);
                 }
             });
             mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -1047,14 +1055,14 @@ public final class MediaOverlay {
                 public void onCompletion(MediaPlayer m) {
                     if (m != vPlayer) return;
                     if (videoFiles.size() > 1) stepVideo(1);
-                    else vPlay.setText(">");
+                    else setPlayIcon(vPlay, false);
                 }
             });
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
                 public boolean onError(MediaPlayer m, int what, int extra) {
                     videoTitle.setText("Cannot play this video");
-                    vPlay.setText(">");
+                    setPlayIcon(vPlay, false);
                     vPrepared = false;
                     return true;
                 }
@@ -1082,11 +1090,11 @@ public final class MediaOverlay {
         try {
             if (vPlayer.isPlaying()) {
                 vPlayer.pause();
-                vPlay.setText(">");
+                setPlayIcon(vPlay, false);
             } else {
                 pauseAudio();
                 vPlayer.start();
-                vPlay.setText("II");
+                setPlayIcon(vPlay, true);
             }
         } catch (Throwable ignored) { }
     }
@@ -1095,7 +1103,7 @@ public final class MediaOverlay {
         try {
             if (vPlayer != null && vPrepared && vPlayer.isPlaying()) {
                 vPlayer.pause();
-                vPlay.setText(">");
+                setPlayIcon(vPlay, false);
             }
         } catch (Throwable ignored) { }
     }
@@ -1104,7 +1112,7 @@ public final class MediaOverlay {
         try {
             if (player != null && prepared && player.isPlaying()) {
                 player.pause();
-                btnPlay.setText(">");
+                setPlayIcon(btnPlay, false);
                 updateFab();
             }
         } catch (Throwable ignored) { }
@@ -1135,6 +1143,157 @@ public final class MediaOverlay {
         Matrix mt = new Matrix();
         mt.setScale(sx, sy, vw / 2f, vh / 2f);
         videoTexture.setTransform(mt);
+    }
+
+    /** Small vector icons drawn with Canvas, so they look the same on every phone. */
+    private static final class Icon extends View {
+        static final int GRIP = 0, PREV = 1, NEXT = 2, PLAY = 3, PAUSE = 4, CLOSE = 5, RESIZE = 6,
+                REFRESH = 7, LIST = 8, GO = 9, VOL = 10, MEDIA = 11, NOTE = 12;
+
+        private int type;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+
+        Icon(Context c, int type) {
+            super(c);
+            this.type = type;
+            setClickable(true);
+        }
+
+        void setType(int t) {
+            if (t != type) {
+                type = t;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            invalidate();
+        }
+
+        private void line(Canvas c, float x1, float y1, float x2, float y2) {
+            c.drawLine(x1, y1, x2, y2, p);
+        }
+
+        private void triangle(Canvas c, float x1, float y1, float x2, float y2, float x3, float y3) {
+            path.reset();
+            path.moveTo(x1, y1);
+            path.lineTo(x2, y2);
+            path.lineTo(x3, y3);
+            path.close();
+            p.setStyle(Paint.Style.FILL);
+            c.drawPath(path, p);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            float size = Math.min(w, h);
+            if (size <= 0) return;
+            c.save();
+            c.translate((w - size) / 2f, (h - size) / 2f);
+            c.scale(size / 24f, size / 24f);
+
+            p.setColor(Color.WHITE);
+            p.setAlpha(isPressed() ? 110 : 255);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setStrokeWidth(2f);
+            p.setStyle(Paint.Style.STROKE);
+
+            switch (type) {
+                case GRIP:
+                    line(c, 6, 8, 18, 8);
+                    line(c, 6, 12, 18, 12);
+                    line(c, 6, 16, 18, 16);
+                    break;
+                case PREV:
+                    line(c, 7, 7, 7, 17);
+                    triangle(c, 18, 7, 18, 17, 9.5f, 12);
+                    break;
+                case NEXT:
+                    line(c, 17, 7, 17, 17);
+                    triangle(c, 6, 7, 6, 17, 14.5f, 12);
+                    break;
+                case PLAY:
+                    triangle(c, 8, 6, 8, 18, 18.5f, 12);
+                    break;
+                case PAUSE:
+                    p.setStyle(Paint.Style.FILL);
+                    rect.set(7.5f, 6, 10.5f, 18);
+                    c.drawRoundRect(rect, 1, 1, p);
+                    rect.set(13.5f, 6, 16.5f, 18);
+                    c.drawRoundRect(rect, 1, 1, p);
+                    break;
+                case CLOSE:
+                    p.setStrokeWidth(2.4f);
+                    line(c, 7, 7, 17, 17);
+                    line(c, 17, 7, 7, 17);
+                    break;
+                case RESIZE:
+                    p.setStrokeWidth(1.8f);
+                    line(c, 18, 9, 9, 18);
+                    line(c, 18, 13, 13, 18);
+                    line(c, 18, 17, 17, 18);
+                    break;
+                case REFRESH:
+                    rect.set(6, 6, 18, 18);
+                    c.drawArc(rect, 40, 280, false, p);
+                    triangle(c, 18.5f, 10.4f, 18.6f, 6.5f, 14.6f, 9.8f);
+                    break;
+                case LIST:
+                    p.setStrokeWidth(2f);
+                    line(c, 10.5f, 8, 19, 8);
+                    line(c, 10.5f, 12, 19, 12);
+                    line(c, 10.5f, 16, 19, 16);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(6.5f, 8, 1.3f, p);
+                    c.drawCircle(6.5f, 12, 1.3f, p);
+                    c.drawCircle(6.5f, 16, 1.3f, p);
+                    break;
+                case GO:
+                    line(c, 6, 12, 18, 12);
+                    line(c, 13, 7, 18, 12);
+                    line(c, 13, 17, 18, 12);
+                    break;
+                case VOL:
+                    path.reset();
+                    path.moveTo(5, 10);
+                    path.lineTo(8.5f, 10);
+                    path.lineTo(12.5f, 6.5f);
+                    path.lineTo(12.5f, 17.5f);
+                    path.lineTo(8.5f, 14);
+                    path.lineTo(5, 14);
+                    path.close();
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    rect.set(9, 8, 19, 16);
+                    c.drawArc(rect, -55, 110, false, p);
+                    break;
+                case MEDIA:
+                    p.setStrokeWidth(1.8f);
+                    rect.set(5, 6.5f, 19, 17.5f);
+                    c.drawRoundRect(rect, 2.5f, 2.5f, p);
+                    triangle(c, 10.5f, 9.2f, 10.5f, 14.8f, 15, 12);
+                    break;
+                case NOTE:
+                    p.setStyle(Paint.Style.FILL);
+                    rect.set(6.4f, 14.5f, 11.6f, 18.5f);
+                    c.drawOval(rect, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2f);
+                    line(c, 11.5f, 16.5f, 11.5f, 6);
+                    line(c, 11.5f, 6, 17.5f, 8.5f);
+                    break;
+                default:
+                    break;
+            }
+            c.restore();
+        }
     }
 
     /** ImageView with pinch zoom, drag and double-tap to fit. */
