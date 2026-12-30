@@ -1,0 +1,888 @@
+package dev.levimedia;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.GestureDetector;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Floating media window: audio player (keeps playing when the window is hidden) and image viewer.
+ * Drag the top-left grip to move, drag the bottom-right corner to resize.
+ */
+public final class MediaOverlay {
+    private static java.lang.ref.WeakReference<Activity> last;
+
+    /** Called repeatedly by the native side; attaches once per Activity. */
+    public static synchronized void start(final Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        if (last != null && last.get() == act) return;
+        last = new java.lang.ref.WeakReference<Activity>(act);
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    new MediaOverlay(act).build();
+                    android.util.Log.i("LeviMedia", "overlay attached to " + act.getClass().getName());
+                } catch (Throwable t) {
+                    android.util.Log.e("LeviMedia", "build failed", t);
+                    synchronized (MediaOverlay.class) { last = null; }
+                }
+            }
+        });
+    }
+
+    private static final String[] AUDIO_EXT = {"mp3", "ogg", "m4a", "wav", "flac", "aac", "opus"};
+    private static final String[] IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "gif"};
+    private static final int MAX_FILES = 500;
+
+    private final Activity act;
+    private final SharedPreferences prefs;
+    private final float density;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    // window
+    private FrameLayout panel;
+    private TextView fab;
+    private int px, py, pw, ph, fx, fy;
+    private boolean visible;
+
+    // shared
+    private EditText folderBox;
+    private TextView status;
+    private TextView tabAudio, tabImages;
+    private LinearLayout audioPane;
+    private FrameLayout imagePane;
+
+    // audio
+    private final List<File> audioFiles = new ArrayList<File>();
+    private final List<String> audioNames = new ArrayList<String>();
+    private ArrayAdapter<String> audioAdapter;
+    private MediaPlayer player;
+    private boolean prepared;
+    private boolean userSeeking;
+    private int audioIndex = -1;
+    private TextView nowPlaying, btnPlay;
+    private SeekBar seek, volSeek;
+    private EditText urlBox;
+
+    // images
+    private final List<File> imageFiles = new ArrayList<File>();
+    private final List<String> imageNames = new ArrayList<String>();
+    private ArrayAdapter<String> imageAdapter;
+    private ListView imageList;
+    private FrameLayout imageLayer;
+    private ZoomImageView zoom;
+    private TextView imageTitle;
+    private int imageIndex = -1;
+    private Bitmap currentBitmap;
+
+    private MediaOverlay(Activity a) {
+        act = a;
+        prefs = a.getSharedPreferences("levimedia", Context.MODE_PRIVATE);
+        density = a.getResources().getDisplayMetrics().density;
+    }
+
+    private int dp(int v) { return Math.round(v * density); }
+    private int screenW() { return act.getResources().getDisplayMetrics().widthPixels; }
+    private int screenH() { return act.getResources().getDisplayMetrics().heightPixels; }
+
+    private TextView button(String label) {
+        TextView t = new TextView(act);
+        t.setText(label);
+        t.setGravity(Gravity.CENTER);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setMinWidth(dp(40));
+        t.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        t.setPadding(dp(8), 0, dp(8), 0);
+        return t;
+    }
+
+    private EditText input(String hint) {
+        EditText e = new EditText(act);
+        e.setSingleLine(true);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        e.setTextColor(Color.WHITE);
+        e.setHint(hint);
+        e.setHintTextColor(0xFF888888);
+        e.setBackgroundColor(0xFF3A3A3A);
+        e.setPadding(dp(8), 0, dp(8), 0);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        e.setImeOptions(EditorInfo.IME_ACTION_GO
+                | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        return e;
+    }
+
+    private ArrayAdapter<String> adapterFor(List<String> names) {
+        return new ArrayAdapter<String>(act, android.R.layout.simple_list_item_1, names) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView t = (TextView) super.getView(position, convertView, parent);
+                t.setTextColor(Color.WHITE);
+                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                t.setSingleLine(true);
+                t.setEllipsize(TextUtils.TruncateAt.END);
+                return t;
+            }
+        };
+    }
+
+    // ------------------------------------------------------------------ build
+
+    private void build() {
+        ViewGroup content = (ViewGroup) act.findViewById(android.R.id.content);
+        int sw = screenW(), sh = screenH();
+
+        pw = prefs.getInt("w", Math.min((int) (sw * 0.6f), dp(440)));
+        ph = prefs.getInt("h", Math.min((int) (sh * 0.75f), dp(340)));
+        px = prefs.getInt("x", (sw - pw) / 2);
+        py = prefs.getInt("y", dp(30));
+        fx = prefs.getInt("fx", dp(8));
+        fy = prefs.getInt("fy", dp(180));
+        visible = prefs.getBoolean("visible", false);
+
+        File ext = act.getExternalFilesDir(null);
+        File def = ext != null ? new File(ext, "media") : new File("/sdcard/Music");
+        try { def.mkdirs(); } catch (Throwable ignored) { }
+        String folder = prefs.getString("folder", def.getAbsolutePath());
+
+        // ---- panel ----
+        panel = new FrameLayout(act);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF1E1E1E);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), 0xFF555555);
+        panel.setBackground(bg);
+        panel.setClickable(true);
+        panel.setElevation(dp(8));
+
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- top bar ----
+        LinearLayout bar = new LinearLayout(act);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xFF2B2B2B);
+        col.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+
+        TextView grip = button("\u2261");
+        tabAudio = button("Audio");
+        tabImages = button("Images");
+        TextView hide = button("X");
+        bar.addView(grip);
+        bar.addView(tabAudio);
+        bar.addView(tabImages);
+        bar.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
+        bar.addView(hide);
+
+        // ---- folder row ----
+        LinearLayout folderRow = new LinearLayout(act);
+        folderRow.setOrientation(LinearLayout.HORIZONTAL);
+        folderRow.setGravity(Gravity.CENTER_VERTICAL);
+        folderRow.setPadding(dp(4), dp(2), dp(4), dp(2));
+        col.addView(folderRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+        folderBox = input("Folder path");
+        folderBox.setText(folder);
+        TextView scanBtn = button("Scan");
+        folderRow.addView(folderBox, new LinearLayout.LayoutParams(0, dp(32), 1f));
+        folderRow.addView(scanBtn);
+
+        status = new TextView(act);
+        status.setTextColor(0xFF9E9E9E);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        status.setPadding(dp(8), 0, dp(8), dp(2));
+        col.addView(status);
+
+        // ---- content ----
+        FrameLayout body = new FrameLayout(act);
+        col.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        buildAudioPane();
+        buildImagePane();
+        body.addView(audioPane, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        body.addView(imagePane, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- resize handle ----
+        TextView handle = new TextView(act);
+        handle.setText("\u25E2");
+        handle.setGravity(Gravity.CENTER);
+        handle.setTextColor(Color.WHITE);
+        GradientDrawable hbg = new GradientDrawable();
+        hbg.setColor(0x88000000);
+        hbg.setCornerRadius(dp(6));
+        handle.setBackground(hbg);
+        panel.addView(handle, new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.BOTTOM | Gravity.END));
+
+        // ---- clicks ----
+        tabAudio.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTab(0); }
+        });
+        tabImages.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTab(1); }
+        });
+        hide.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setVisible(false); }
+        });
+        scanBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { scan(); hideKeyboard(); }
+        });
+        folderBox.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent ev) {
+                scan();
+                hideKeyboard();
+                return true;
+            }
+        });
+
+        // drag to move
+        grip.setOnTouchListener(new View.OnTouchListener() {
+            float ox, oy;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        ox = px - e.getRawX();
+                        oy = py - e.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        px = (int) (e.getRawX() + ox);
+                        py = (int) (e.getRawY() + oy);
+                        applyPanel();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        save();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // drag to resize
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            float sx, sy;
+            int w0, h0;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        sx = e.getRawX();
+                        sy = e.getRawY();
+                        w0 = pw;
+                        h0 = ph;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        pw = w0 + (int) (e.getRawX() - sx);
+                        ph = h0 + (int) (e.getRawY() - sy);
+                        applyPanel();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        save();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // ---- floating button ----
+        fab = new TextView(act);
+        fab.setText("MEDIA");
+        fab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        fab.setGravity(Gravity.CENTER);
+        fab.setTextColor(Color.WHITE);
+        GradientDrawable fbg = new GradientDrawable();
+        fbg.setShape(GradientDrawable.OVAL);
+        fbg.setColor(0xCC8E44AD);
+        fab.setBackground(fbg);
+        fab.setElevation(dp(10));
+        fab.setOnTouchListener(new View.OnTouchListener() {
+            float ox, oy;
+            boolean moved;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        ox = fx - e.getRawX();
+                        oy = fy - e.getRawY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float nx = e.getRawX() + ox, ny = e.getRawY() + oy;
+                        if (!moved && Math.abs(nx - fx) + Math.abs(ny - fy) > dp(6)) moved = true;
+                        if (moved) {
+                            fx = (int) nx;
+                            fy = (int) ny;
+                            applyFab();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) setVisible(!visible); else save();
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        save();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        content.addView(panel, new FrameLayout.LayoutParams(pw, ph));
+        content.addView(fab, new FrameLayout.LayoutParams(dp(44), dp(44)));
+        applyPanel();
+        applyFab();
+        panel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        showTab(prefs.getInt("tab", 0));
+        scan();
+        startTicker();
+    }
+
+    private void buildAudioPane() {
+        audioPane = new LinearLayout(act);
+        audioPane.setOrientation(LinearLayout.VERTICAL);
+
+        ListView list = new ListView(act);
+        audioAdapter = adapterFor(audioNames);
+        list.setAdapter(audioAdapter);
+        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                playIndex(position);
+            }
+        });
+        audioPane.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout controls = new LinearLayout(act);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setBackgroundColor(0xFF262626);
+        controls.setPadding(dp(6), dp(4), dp(6), dp(4));
+        audioPane.addView(controls, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        nowPlaying = new TextView(act);
+        nowPlaying.setText("Nothing playing");
+        nowPlaying.setTextColor(Color.WHITE);
+        nowPlaying.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        nowPlaying.setSingleLine(true);
+        nowPlaying.setEllipsize(TextUtils.TruncateAt.END);
+        controls.addView(nowPlaying);
+
+        seek = new SeekBar(act);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (fromUser && player != null && prepared) player.seekTo(p);
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { userSeeking = true; }
+            @Override public void onStopTrackingTouch(SeekBar s) { userSeeking = false; }
+        });
+        controls.addView(seek);
+
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        controls.addView(row);
+
+        TextView prev = button("|<");
+        btnPlay = button(">");
+        TextView next = button(">|");
+        TextView volLabel = button("Vol");
+        volSeek = new SeekBar(act);
+        volSeek.setMax(100);
+        volSeek.setProgress(prefs.getInt("vol", 70));
+        volSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) { applyVolume(); }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { save(); }
+        });
+        row.addView(prev);
+        row.addView(btnPlay);
+        row.addView(next);
+        row.addView(volLabel);
+        row.addView(volSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepAudio(-1); }
+        });
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepAudio(1); }
+        });
+        btnPlay.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { togglePlay(); }
+        });
+
+        LinearLayout urlRow = new LinearLayout(act);
+        urlRow.setOrientation(LinearLayout.HORIZONTAL);
+        urlRow.setGravity(Gravity.CENTER_VERTICAL);
+        controls.addView(urlRow);
+        urlBox = input("Audio URL (.mp3 / .ogg ...)");
+        TextView urlGo = button("URL");
+        urlRow.addView(urlBox, new LinearLayout.LayoutParams(0, dp(32), 1f));
+        urlRow.addView(urlGo);
+        urlGo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { playUrl(); }
+        });
+        urlBox.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent ev) {
+                playUrl();
+                return true;
+            }
+        });
+    }
+
+    private void buildImagePane() {
+        imagePane = new FrameLayout(act);
+
+        imageList = new ListView(act);
+        imageAdapter = adapterFor(imageNames);
+        imageList.setAdapter(imageAdapter);
+        imageList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                showImage(position);
+            }
+        });
+        imagePane.addView(imageList, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        imageLayer = new FrameLayout(act);
+        imageLayer.setBackgroundColor(0xFF000000);
+        imageLayer.setVisibility(View.GONE);
+        imageLayer.setClickable(true);
+        zoom = new ZoomImageView(act);
+        imageLayer.addView(zoom, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout nav = new LinearLayout(act);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setBackgroundColor(0xAA000000);
+        TextView prev = button("<");
+        TextView next = button(">");
+        TextView back = button("List");
+        imageTitle = new TextView(act);
+        imageTitle.setTextColor(Color.WHITE);
+        imageTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        imageTitle.setSingleLine(true);
+        imageTitle.setEllipsize(TextUtils.TruncateAt.END);
+        imageTitle.setGravity(Gravity.CENTER);
+        nav.addView(prev);
+        nav.addView(imageTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nav.addView(next);
+        nav.addView(back);
+        imageLayer.addView(nav, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.TOP));
+        imagePane.addView(imageLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepImage(-1); }
+        });
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepImage(1); }
+        });
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeImage(); }
+        });
+    }
+
+    // ------------------------------------------------------------------ window helpers
+
+    private void applyPanel() {
+        int sw = screenW(), sh = screenH();
+        pw = Math.max(dp(260), Math.min(pw, sw));
+        ph = Math.max(dp(240), Math.min(ph, sh));
+        px = Math.max(0, Math.min(px, sw - pw));
+        py = Math.max(0, Math.min(py, sh - ph));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
+        lp.width = pw;
+        lp.height = ph;
+        lp.leftMargin = px;
+        lp.topMargin = py;
+        lp.gravity = Gravity.TOP | Gravity.START;
+        panel.setLayoutParams(lp);
+    }
+
+    private void applyFab() {
+        int size = dp(44);
+        fx = Math.max(0, Math.min(fx, screenW() - size));
+        fy = Math.max(0, Math.min(fy, screenH() - size));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) fab.getLayoutParams();
+        lp.leftMargin = fx;
+        lp.topMargin = fy;
+        lp.gravity = Gravity.TOP | Gravity.START;
+        fab.setLayoutParams(lp);
+    }
+
+    private void setVisible(boolean v) {
+        visible = v;
+        panel.setVisibility(v ? View.VISIBLE : View.GONE);
+        if (v) applyPanel(); else hideKeyboard();
+        save();
+    }
+
+    private void showTab(int tab) {
+        audioPane.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
+        imagePane.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
+        tabAudio.setBackgroundColor(tab == 0 ? 0xFF8E44AD : Color.TRANSPARENT);
+        tabImages.setBackgroundColor(tab == 1 ? 0xFF8E44AD : Color.TRANSPARENT);
+        if (tab == 0) closeImage();
+        prefs.edit().putInt("tab", tab).apply();
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(folderBox.getWindowToken(), 0);
+    }
+
+    private void save() {
+        prefs.edit()
+                .putInt("x", px).putInt("y", py).putInt("w", pw).putInt("h", ph)
+                .putInt("fx", fx).putInt("fy", fy)
+                .putBoolean("visible", visible)
+                .putInt("vol", volSeek != null ? volSeek.getProgress() : 70)
+                .putString("folder", folderBox.getText().toString().trim())
+                .apply();
+    }
+
+    // ------------------------------------------------------------------ scanning
+
+    private static boolean hasExt(String name, String[] exts) {
+        String n = name.toLowerCase(Locale.ROOT);
+        for (String e : exts) if (n.endsWith("." + e)) return true;
+        return false;
+    }
+
+    private void collect(File dir, int depth) {
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (audioFiles.size() + imageFiles.size() >= MAX_FILES) return;
+            if (f.isDirectory()) {
+                if (depth < 2) collect(f, depth + 1);
+            } else if (hasExt(f.getName(), AUDIO_EXT)) {
+                audioFiles.add(f);
+            } else if (hasExt(f.getName(), IMAGE_EXT)) {
+                imageFiles.add(f);
+            }
+        }
+    }
+
+    private void scan() {
+        audioFiles.clear();
+        imageFiles.clear();
+        File dir = new File(folderBox.getText().toString().trim());
+        boolean readable = dir.isDirectory() && dir.canRead() && dir.listFiles() != null;
+        if (readable) {
+            try { collect(dir, 0); } catch (Throwable ignored) { }
+        }
+        Comparator<File> byName = new Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        };
+        Collections.sort(audioFiles, byName);
+        Collections.sort(imageFiles, byName);
+        audioNames.clear();
+        for (File f : audioFiles) audioNames.add(f.getName());
+        imageNames.clear();
+        for (File f : imageFiles) imageNames.add(f.getName());
+        audioAdapter.notifyDataSetChanged();
+        imageAdapter.notifyDataSetChanged();
+        audioIndex = -1;
+        if (!readable) {
+            status.setText("Cannot read this folder (wrong path or no permission).");
+        } else if (audioFiles.isEmpty() && imageFiles.isEmpty()) {
+            status.setText("Folder is empty. Put audio or image files in it, then tap Scan.");
+        } else {
+            status.setText(audioFiles.size() + " audio, " + imageFiles.size() + " images");
+        }
+        save();
+    }
+
+    // ------------------------------------------------------------------ audio
+
+    private void applyVolume() {
+        if (player != null && prepared) {
+            float v = volSeek.getProgress() / 100f;
+            try { player.setVolume(v, v); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try { player.release(); } catch (Throwable ignored) { }
+            player = null;
+        }
+        prepared = false;
+    }
+
+    private void playSource(String source, String title) {
+        releasePlayer();
+        nowPlaying.setText("Loading: " + title);
+        btnPlay.setText(">");
+        try {
+            final MediaPlayer mp = new MediaPlayer();
+            player = mp;
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build());
+            mp.setDataSource(source);
+            final String shown = title;
+            mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override
+                public void onPrepared(MediaPlayer m) {
+                    if (m != player) return;
+                    prepared = true;
+                    seek.setMax(Math.max(1, m.getDuration()));
+                    applyVolume();
+                    m.start();
+                    nowPlaying.setText(shown);
+                    btnPlay.setText("II");
+                    updateFab();
+                }
+            });
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer m) {
+                    if (m != player) return;
+                    if (!audioFiles.isEmpty() && audioIndex >= 0) stepAudio(1);
+                    else { btnPlay.setText(">"); updateFab(); }
+                }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer m, int what, int extra) {
+                    nowPlaying.setText("Cannot play this file");
+                    btnPlay.setText(">");
+                    prepared = false;
+                    updateFab();
+                    return true;
+                }
+            });
+            mp.prepareAsync();
+        } catch (Throwable t) {
+            nowPlaying.setText("Cannot play this file");
+            releasePlayer();
+            updateFab();
+        }
+    }
+
+    private void playIndex(int i) {
+        if (i < 0 || i >= audioFiles.size()) return;
+        audioIndex = i;
+        File f = audioFiles.get(i);
+        playSource(f.getAbsolutePath(), f.getName());
+    }
+
+    private void stepAudio(int dir) {
+        if (audioFiles.isEmpty()) return;
+        int n = audioFiles.size();
+        int i = audioIndex < 0 ? 0 : (audioIndex + dir + n) % n;
+        playIndex(i);
+    }
+
+    private void togglePlay() {
+        if (player == null) {
+            if (!audioFiles.isEmpty()) playIndex(Math.max(0, audioIndex));
+            return;
+        }
+        if (!prepared) return;
+        try {
+            if (player.isPlaying()) {
+                player.pause();
+                btnPlay.setText(">");
+            } else {
+                player.start();
+                btnPlay.setText("II");
+            }
+        } catch (Throwable ignored) { }
+        updateFab();
+    }
+
+    private void playUrl() {
+        String u = urlBox.getText().toString().trim();
+        if (u.isEmpty()) return;
+        if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
+        audioIndex = -1;
+        playSource(u, u);
+        hideKeyboard();
+    }
+
+    private void updateFab() {
+        boolean playing = false;
+        try { playing = player != null && prepared && player.isPlaying(); } catch (Throwable ignored) { }
+        fab.setText(playing ? "\u266A" : "MEDIA");
+        fab.setTextSize(TypedValue.COMPLEX_UNIT_SP, playing ? 18 : 9);
+    }
+
+    private void startTicker() {
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (player != null && prepared && !userSeeking) {
+                        seek.setProgress(player.getCurrentPosition());
+                    }
+                } catch (Throwable ignored) { }
+                handler.postDelayed(this, 500);
+            }
+        }, 500);
+    }
+
+    // ------------------------------------------------------------------ images
+
+    private void showImage(int i) {
+        if (i < 0 || i >= imageFiles.size()) return;
+        imageIndex = i;
+        File f = imageFiles.get(i);
+        imageTitle.setText(f.getName() + "  (" + (i + 1) + "/" + imageFiles.size() + ")");
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            int sample = 1;
+            while (o.outWidth / sample > 2048 || o.outHeight / sample > 2048) sample *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath(), o2);
+            if (bmp == null) {
+                imageTitle.setText("Cannot open " + f.getName());
+            } else {
+                zoom.setImageBitmap(bmp);
+                zoom.fit();
+                if (currentBitmap != null && currentBitmap != bmp) currentBitmap.recycle();
+                currentBitmap = bmp;
+            }
+        } catch (Throwable t) {
+            imageTitle.setText("Cannot open " + f.getName());
+        }
+        imageLayer.setVisibility(View.VISIBLE);
+    }
+
+    private void stepImage(int dir) {
+        if (imageFiles.isEmpty()) return;
+        int n = imageFiles.size();
+        showImage((imageIndex + dir + n) % n);
+    }
+
+    private void closeImage() {
+        if (imageLayer != null) imageLayer.setVisibility(View.GONE);
+    }
+
+    /** ImageView with pinch zoom, drag and double-tap to fit. */
+    private static final class ZoomImageView extends ImageView {
+        private final Matrix m = new Matrix();
+        private final ScaleGestureDetector scaleDetector;
+        private final GestureDetector tapDetector;
+        private float lastX, lastY;
+
+        ZoomImageView(Context c) {
+            super(c);
+            setScaleType(ScaleType.MATRIX);
+            scaleDetector = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override
+                public boolean onScale(ScaleGestureDetector d) {
+                    float f = d.getScaleFactor();
+                    m.postScale(f, f, d.getFocusX(), d.getFocusY());
+                    setImageMatrix(m);
+                    return true;
+                }
+            });
+            tapDetector = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onDoubleTap(MotionEvent e) {
+                    fit();
+                    return true;
+                }
+            });
+        }
+
+        void fit() {
+            Drawable d = getDrawable();
+            if (d == null || getWidth() == 0) return;
+            float vw = getWidth(), vh = getHeight();
+            float dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+            if (dw <= 0 || dh <= 0) return;
+            float s = Math.min(vw / dw, vh / dh);
+            m.reset();
+            m.postScale(s, s);
+            m.postTranslate((vw - dw * s) / 2f, (vh - dh * s) / 2f);
+            setImageMatrix(m);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            super.onSizeChanged(w, h, ow, oh);
+            fit();
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            tapDetector.onTouchEvent(e);
+            scaleDetector.onTouchEvent(e);
+            if (!scaleDetector.isInProgress() && e.getPointerCount() == 1) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        lastX = e.getX();
+                        lastY = e.getY();
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        m.postTranslate(e.getX() - lastX, e.getY() - lastY);
+                        lastX = e.getX();
+                        lastY = e.getY();
+                        setImageMatrix(m);
+                        break;
+                }
+            } else if (e.getPointerCount() > 1) {
+                lastX = e.getX();
+                lastY = e.getY();
+            }
+            return true;
+        }
+    }
+}
