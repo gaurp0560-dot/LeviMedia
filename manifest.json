@@ -1,0 +1,10 @@
+{
+  "type": "preload-native",
+  "name": "LeviMedia",
+  "author": "Shubh.3b",
+  "version": "0.1.0",
+  "entry": "liblevimedia.so",
+  "minecraft_versions": [
+    "1.26.*"
+  ]
+}
