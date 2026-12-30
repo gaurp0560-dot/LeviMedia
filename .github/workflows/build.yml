@@ -1,0 +1,51 @@
+name: Build LeviMedia levipack
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+          AJ=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar
+          echo "build-tools: $BT"; echo "android.jar: $AJ"; echo "ndk: $NDK"
+
+          # 1) Java -> dex
+          mkdir -p build/classes
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -d build/classes MediaOverlay.java
+          "$BT/d8" --release --min-api 26 --lib "$AJ" --output build $(find build/classes -name '*.class')
+          mv build/classes.dex build/overlay.dex
+
+          # 2) dex -> C header
+          command -v xxd >/dev/null || sudo apt-get install -y xxd
+          (cd build && xxd -i overlay.dex > ../overlay_dex.h)
+
+          # 3) C++ -> .so
+          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
+          mkdir -p pkg/levimedia
+          "$CXX" -shared -fPIC -std=c++20 -O2 -fvisibility=hidden -static-libstdc++ \
+            main.cpp -llog -ldl -o pkg/levimedia/liblevimedia.so
+
+          # 4) package
+          cp manifest.json pkg/levimedia/
+          (cd pkg && zip -r ../LeviMedia.levipack levimedia)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LeviMedia
+          path: LeviMedia.levipack
