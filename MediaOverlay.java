@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
@@ -20,6 +21,8 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -69,6 +72,7 @@ public final class MediaOverlay {
 
     private static final String[] AUDIO_EXT = {"mp3", "ogg", "m4a", "wav", "flac", "aac", "opus"};
     private static final String[] IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "gif"};
+    private static final String[] VIDEO_EXT = {"mp4", "mkv", "webm", "3gp", "mov", "m4v"};
     private static final int MAX_FILES = 500;
 
     private final Activity act;
@@ -85,9 +89,10 @@ public final class MediaOverlay {
     // shared
     private EditText folderBox;
     private TextView status;
-    private TextView tabAudio, tabImages;
+    private TextView tabAudio, tabImages, tabVideo;
     private LinearLayout audioPane;
     private FrameLayout imagePane;
+    private FrameLayout videoPane;
 
     // audio
     private final List<File> audioFiles = new ArrayList<File>();
@@ -111,6 +116,22 @@ public final class MediaOverlay {
     private TextView imageTitle;
     private int imageIndex = -1;
     private Bitmap currentBitmap;
+
+    // video
+    private final List<File> videoFiles = new ArrayList<File>();
+    private final List<String> videoNames = new ArrayList<String>();
+    private ArrayAdapter<String> videoAdapter;
+    private FrameLayout videoLayer;
+    private TextureView videoTexture;
+    private Surface vSurface;
+    private MediaPlayer vPlayer;
+    private boolean vPrepared;
+    private boolean userSeekingV;
+    private int vIndex = -1;
+    private int pendingVideo = -1;
+    private int vW, vH;
+    private TextView videoTitle, vPlay, vTime;
+    private SeekBar vSeek;
 
     private MediaOverlay(Activity a) {
         act = a;
@@ -206,10 +227,15 @@ public final class MediaOverlay {
 
         TextView grip = button("\u2261");
         tabAudio = button("Audio");
+        tabVideo = button("Video");
         tabImages = button("Images");
+        tabAudio.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tabVideo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tabImages.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         TextView hide = button("X");
         bar.addView(grip);
         bar.addView(tabAudio);
+        bar.addView(tabVideo);
         bar.addView(tabImages);
         bar.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
         bar.addView(hide);
@@ -238,9 +264,12 @@ public final class MediaOverlay {
 
         buildAudioPane();
         buildImagePane();
+        buildVideoPane();
         body.addView(audioPane, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         body.addView(imagePane, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        body.addView(videoPane, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- resize handle ----
@@ -260,6 +289,9 @@ public final class MediaOverlay {
         });
         tabImages.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showTab(1); }
+        });
+        tabVideo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTab(2); }
         });
         hide.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { setVisible(false); }
@@ -533,7 +565,7 @@ public final class MediaOverlay {
 
     private void applyPanel() {
         int sw = screenW(), sh = screenH();
-        pw = Math.max(dp(260), Math.min(pw, sw));
+        pw = Math.max(dp(300), Math.min(pw, sw));
         ph = Math.max(dp(240), Math.min(ph, sh));
         px = Math.max(0, Math.min(px, sw - pw));
         py = Math.max(0, Math.min(py, sh - ph));
@@ -560,16 +592,24 @@ public final class MediaOverlay {
     private void setVisible(boolean v) {
         visible = v;
         panel.setVisibility(v ? View.VISIBLE : View.GONE);
-        if (v) applyPanel(); else hideKeyboard();
+        if (v) {
+            applyPanel();
+        } else {
+            closeVideo();
+            hideKeyboard();
+        }
         save();
     }
 
     private void showTab(int tab) {
         audioPane.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
         imagePane.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
+        videoPane.setVisibility(tab == 2 ? View.VISIBLE : View.GONE);
         tabAudio.setBackgroundColor(tab == 0 ? 0xFF8E44AD : Color.TRANSPARENT);
         tabImages.setBackgroundColor(tab == 1 ? 0xFF8E44AD : Color.TRANSPARENT);
-        if (tab == 0) closeImage();
+        tabVideo.setBackgroundColor(tab == 2 ? 0xFF8E44AD : Color.TRANSPARENT);
+        if (tab != 1) closeImage();
+        if (tab != 2) closeVideo();
         prefs.edit().putInt("tab", tab).apply();
     }
 
@@ -600,13 +640,15 @@ public final class MediaOverlay {
         File[] list = dir.listFiles();
         if (list == null) return;
         for (File f : list) {
-            if (audioFiles.size() + imageFiles.size() >= MAX_FILES) return;
+            if (audioFiles.size() + imageFiles.size() + videoFiles.size() >= MAX_FILES) return;
             if (f.isDirectory()) {
                 if (depth < 2) collect(f, depth + 1);
             } else if (hasExt(f.getName(), AUDIO_EXT)) {
                 audioFiles.add(f);
             } else if (hasExt(f.getName(), IMAGE_EXT)) {
                 imageFiles.add(f);
+            } else if (hasExt(f.getName(), VIDEO_EXT)) {
+                videoFiles.add(f);
             }
         }
     }
@@ -614,6 +656,7 @@ public final class MediaOverlay {
     private void scan() {
         audioFiles.clear();
         imageFiles.clear();
+        videoFiles.clear();
         File dir = new File(folderBox.getText().toString().trim());
         boolean readable = dir.isDirectory() && dir.canRead() && dir.listFiles() != null;
         if (readable) {
@@ -626,19 +669,23 @@ public final class MediaOverlay {
         };
         Collections.sort(audioFiles, byName);
         Collections.sort(imageFiles, byName);
+        Collections.sort(videoFiles, byName);
         audioNames.clear();
         for (File f : audioFiles) audioNames.add(f.getName());
         imageNames.clear();
         for (File f : imageFiles) imageNames.add(f.getName());
         audioAdapter.notifyDataSetChanged();
+        videoNames.clear();
+        for (File f : videoFiles) videoNames.add(f.getName());
         imageAdapter.notifyDataSetChanged();
+        videoAdapter.notifyDataSetChanged();
         audioIndex = -1;
         if (!readable) {
             status.setText("Cannot read this folder (wrong path or no permission).");
-        } else if (audioFiles.isEmpty() && imageFiles.isEmpty()) {
-            status.setText("Folder is empty. Put audio or image files in it, then tap Scan.");
+        } else if (audioFiles.isEmpty() && imageFiles.isEmpty() && videoFiles.isEmpty()) {
+            status.setText("Folder is empty. Put audio, video or image files in it, then tap Scan.");
         } else {
-            status.setText(audioFiles.size() + " audio, " + imageFiles.size() + " images");
+            status.setText(audioFiles.size() + " audio, " + videoFiles.size() + " video, " + imageFiles.size() + " images");
         }
         save();
     }
@@ -646,9 +693,12 @@ public final class MediaOverlay {
     // ------------------------------------------------------------------ audio
 
     private void applyVolume() {
+        float v = volSeek.getProgress() / 100f;
         if (player != null && prepared) {
-            float v = volSeek.getProgress() / 100f;
             try { player.setVolume(v, v); } catch (Throwable ignored) { }
+        }
+        if (vPlayer != null && vPrepared) {
+            try { vPlayer.setVolume(v, v); } catch (Throwable ignored) { }
         }
     }
 
@@ -661,6 +711,7 @@ public final class MediaOverlay {
     }
 
     private void playSource(String source, String title) {
+        pauseVideo();
         releasePlayer();
         nowPlaying.setText("Loading: " + title);
         btnPlay.setText(">");
@@ -737,6 +788,7 @@ public final class MediaOverlay {
                 player.pause();
                 btnPlay.setText(">");
             } else {
+                pauseVideo();
                 player.start();
                 btnPlay.setText("II");
             }
@@ -767,6 +819,11 @@ public final class MediaOverlay {
                 try {
                     if (player != null && prepared && !userSeeking) {
                         seek.setProgress(player.getCurrentPosition());
+                    }
+                    if (vPlayer != null && vPrepared && !userSeekingV) {
+                        int pos = vPlayer.getCurrentPosition();
+                        vSeek.setProgress(pos);
+                        vTime.setText(fmt(pos) + " / " + fmt(vPlayer.getDuration()));
                     }
                 } catch (Throwable ignored) { }
                 handler.postDelayed(this, 500);
@@ -812,6 +869,272 @@ public final class MediaOverlay {
 
     private void closeImage() {
         if (imageLayer != null) imageLayer.setVisibility(View.GONE);
+    }
+
+    // ------------------------------------------------------------------ video
+
+    private static String fmt(int ms) {
+        int sec = Math.max(0, ms / 1000);
+        return (sec / 60) + ":" + (sec % 60 < 10 ? "0" : "") + (sec % 60);
+    }
+
+    private void buildVideoPane() {
+        videoPane = new FrameLayout(act);
+
+        ListView list = new ListView(act);
+        videoAdapter = adapterFor(videoNames);
+        list.setAdapter(videoAdapter);
+        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                showVideo(position);
+            }
+        });
+        videoPane.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        videoLayer = new FrameLayout(act);
+        videoLayer.setBackgroundColor(0xFF000000);
+        videoLayer.setVisibility(View.GONE);
+        videoLayer.setClickable(true);
+
+        videoTexture = new TextureView(act);
+        videoTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                vSurface = new Surface(st);
+                if (pendingVideo >= 0) {
+                    int i = pendingVideo;
+                    pendingVideo = -1;
+                    startVideo(i);
+                }
+            }
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) { fitVideo(); }
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                releaseVideoPlayer();
+                if (vSurface != null) {
+                    vSurface.release();
+                    vSurface = null;
+                }
+                return true;
+            }
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture st) { }
+        });
+        videoLayer.addView(videoTexture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // top bar: previous, title, next, back to list
+        LinearLayout nav = new LinearLayout(act);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setBackgroundColor(0xAA000000);
+        TextView prev = button("<");
+        TextView next = button(">");
+        TextView back = button("List");
+        videoTitle = new TextView(act);
+        videoTitle.setTextColor(Color.WHITE);
+        videoTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        videoTitle.setSingleLine(true);
+        videoTitle.setEllipsize(TextUtils.TruncateAt.END);
+        videoTitle.setGravity(Gravity.CENTER);
+        nav.addView(prev);
+        nav.addView(videoTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nav.addView(next);
+        nav.addView(back);
+        videoLayer.addView(nav, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.TOP));
+
+        // bottom bar: play/pause, seek, time
+        LinearLayout ctl = new LinearLayout(act);
+        ctl.setOrientation(LinearLayout.HORIZONTAL);
+        ctl.setGravity(Gravity.CENTER_VERTICAL);
+        ctl.setBackgroundColor(0xAA000000);
+        vPlay = button(">");
+        vSeek = new SeekBar(act);
+        vTime = new TextView(act);
+        vTime.setTextColor(Color.WHITE);
+        vTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        vTime.setText("0:00 / 0:00");
+        vTime.setPadding(dp(4), 0, dp(36), 0);
+        ctl.addView(vPlay);
+        ctl.addView(vSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ctl.addView(vTime);
+        videoLayer.addView(ctl, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.BOTTOM));
+
+        videoPane.addView(videoLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        vSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser && vPlayer != null && vPrepared) vPlayer.seekTo(p);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { userSeekingV = true; }
+            @Override public void onStopTrackingTouch(SeekBar sb) { userSeekingV = false; }
+        });
+        vPlay.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleVideo(); }
+        });
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepVideo(-1); }
+        });
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepVideo(1); }
+        });
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeVideo(); }
+        });
+    }
+
+    private void showVideo(int i) {
+        if (i < 0 || i >= videoFiles.size()) return;
+        vIndex = i;
+        videoLayer.setVisibility(View.VISIBLE);
+        if (vSurface != null) {
+            startVideo(i);
+        } else {
+            pendingVideo = i; // starts as soon as the texture is ready
+        }
+    }
+
+    private void startVideo(int i) {
+        if (i < 0 || i >= videoFiles.size() || vSurface == null) return;
+        pauseAudio();
+        releaseVideoPlayer();
+        vIndex = i;
+        File f = videoFiles.get(i);
+        videoTitle.setText(f.getName() + "  (" + (i + 1) + "/" + videoFiles.size() + ")");
+        vPlay.setText(">");
+        vSeek.setProgress(0);
+        vW = 0;
+        vH = 0;
+        try {
+            final MediaPlayer mp = new MediaPlayer();
+            vPlayer = mp;
+            mp.setSurface(vSurface);
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build());
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+                @Override
+                public void onVideoSizeChanged(MediaPlayer m, int w, int h) {
+                    vW = w;
+                    vH = h;
+                    fitVideo();
+                }
+            });
+            mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override
+                public void onPrepared(MediaPlayer m) {
+                    if (m != vPlayer) return;
+                    vPrepared = true;
+                    vSeek.setMax(Math.max(1, m.getDuration()));
+                    vW = m.getVideoWidth();
+                    vH = m.getVideoHeight();
+                    fitVideo();
+                    applyVolume();
+                    m.start();
+                    vPlay.setText("II");
+                }
+            });
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer m) {
+                    if (m != vPlayer) return;
+                    if (videoFiles.size() > 1) stepVideo(1);
+                    else vPlay.setText(">");
+                }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer m, int what, int extra) {
+                    videoTitle.setText("Cannot play this video");
+                    vPlay.setText(">");
+                    vPrepared = false;
+                    return true;
+                }
+            });
+            mp.prepareAsync();
+        } catch (Throwable t) {
+            videoTitle.setText("Cannot play this video");
+            releaseVideoPlayer();
+        }
+    }
+
+    private void stepVideo(int dir) {
+        if (videoFiles.isEmpty()) return;
+        int n = videoFiles.size();
+        int i = vIndex < 0 ? 0 : (vIndex + dir + n) % n;
+        showVideo(i);
+    }
+
+    private void toggleVideo() {
+        if (vPlayer == null) {
+            if (vIndex >= 0) showVideo(vIndex);
+            return;
+        }
+        if (!vPrepared) return;
+        try {
+            if (vPlayer.isPlaying()) {
+                vPlayer.pause();
+                vPlay.setText(">");
+            } else {
+                pauseAudio();
+                vPlayer.start();
+                vPlay.setText("II");
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private void pauseVideo() {
+        try {
+            if (vPlayer != null && vPrepared && vPlayer.isPlaying()) {
+                vPlayer.pause();
+                vPlay.setText(">");
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private void pauseAudio() {
+        try {
+            if (player != null && prepared && player.isPlaying()) {
+                player.pause();
+                btnPlay.setText(">");
+                updateFab();
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private void releaseVideoPlayer() {
+        if (vPlayer != null) {
+            try { vPlayer.release(); } catch (Throwable ignored) { }
+            vPlayer = null;
+        }
+        vPrepared = false;
+    }
+
+    private void closeVideo() {
+        pendingVideo = -1;
+        releaseVideoPlayer();
+        if (videoLayer != null) videoLayer.setVisibility(View.GONE);
+    }
+
+    /** Keeps the video's aspect ratio inside the TextureView. */
+    private void fitVideo() {
+        if (videoTexture == null || vW <= 0 || vH <= 0) return;
+        float vw = videoTexture.getWidth(), vh = videoTexture.getHeight();
+        if (vw <= 0 || vh <= 0) return;
+        float scale = Math.min(vw / vW, vh / vH);
+        float sx = scale * vW / vw;
+        float sy = scale * vH / vh;
+        Matrix mt = new Matrix();
+        mt.setScale(sx, sy, vw / 2f, vh / 2f);
+        videoTexture.setTransform(mt);
     }
 
     /** ImageView with pinch zoom, drag and double-tap to fit. */
