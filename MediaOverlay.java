@@ -8,6 +8,8 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -87,6 +89,7 @@ public final class MediaOverlay {
     // window
     private FrameLayout panel;
     private Icon fab;
+    private Glow glow;
     private int px, py, pw, ph, fx, fy;
     private boolean visible;
 
@@ -138,6 +141,10 @@ public final class MediaOverlay {
     private TextView videoTitle, vTime;
     private Icon vPlay;
     private SeekBar vSeek;
+    private LinearLayout videoNav, videoCtl;
+    private final Runnable hideBars = new Runnable() {
+        @Override public void run() { setVideoBars(false); }
+    };
 
     private MediaOverlay(Activity a) {
         act = a;
@@ -232,6 +239,9 @@ public final class MediaOverlay {
         LinearLayout col = new LinearLayout(act);
         col.setOrientation(LinearLayout.VERTICAL);
         panel.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        glow = new Glow(act, density);
+        panel.addView(glow, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- top bar ----
@@ -374,9 +384,12 @@ public final class MediaOverlay {
 
         // ---- floating button ----
         fab = new Icon(act, Icon.MEDIA);
+        fab.setRing(true);
+        fab.setTint(Color.BLACK);
         GradientDrawable fbg = new GradientDrawable();
         fbg.setShape(GradientDrawable.OVAL);
-        fbg.setColor(0xCC8E44AD);
+        fbg.setColor(0xFFFFFFFF);
+        fbg.setStroke(dp(1), 0x33000000);
         fab.setBackground(fbg);
         fab.setElevation(dp(10));
         fab.setOnTouchListener(new View.OnTouchListener() {
@@ -815,9 +828,14 @@ public final class MediaOverlay {
     }
 
     private void updateFab() {
-        boolean playing = false;
-        try { playing = player != null && prepared && player.isPlaying(); } catch (Throwable ignored) { }
-        fab.setType(playing ? Icon.NOTE : Icon.MEDIA);
+        boolean audioOn = false, videoOn = false;
+        try { audioOn = player != null && prepared && player.isPlaying(); } catch (Throwable ignored) { }
+        try { videoOn = vPlayer != null && vPrepared && vPlayer.isPlaying(); } catch (Throwable ignored) { }
+        boolean playing = audioOn || videoOn;
+        fab.setType(audioOn ? Icon.EQ : Icon.MEDIA);
+        // the outline only animates while something plays, so idle costs no battery
+        fab.setAnimating(playing);
+        glow.setAnimating(playing && visible);
     }
 
     private void startTicker() {
@@ -833,6 +851,7 @@ public final class MediaOverlay {
                         vSeek.setProgress(pos);
                         vTime.setText(fmt(pos) + " / " + fmt(vPlayer.getDuration()));
                     }
+                    updateFab();
                 } catch (Throwable ignored) { }
                 handler.postDelayed(this, 500);
             }
@@ -933,9 +952,22 @@ public final class MediaOverlay {
         });
         videoLayer.addView(videoTexture, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // tap the video to show or hide the title bar and the controls
+        videoTexture.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (videoNav.getVisibility() == View.VISIBLE) {
+                    handler.removeCallbacks(hideBars);
+                    setVideoBars(false);
+                } else {
+                    showVideoBars();
+                }
+            }
+        });
 
         // top bar: previous, title, next, back to list
         LinearLayout nav = new LinearLayout(act);
+        videoNav = nav;
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setGravity(Gravity.CENTER_VERTICAL);
         nav.setBackgroundColor(0xAA000000);
@@ -957,6 +989,7 @@ public final class MediaOverlay {
 
         // bottom bar: play/pause, seek, time
         LinearLayout ctl = new LinearLayout(act);
+        videoCtl = ctl;
         ctl.setOrientation(LinearLayout.HORIZONTAL);
         ctl.setGravity(Gravity.CENTER_VERTICAL);
         ctl.setBackgroundColor(0xAA000000);
@@ -980,8 +1013,14 @@ public final class MediaOverlay {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
                 if (fromUser && vPlayer != null && vPrepared) vPlayer.seekTo(p);
             }
-            @Override public void onStartTrackingTouch(SeekBar sb) { userSeekingV = true; }
-            @Override public void onStopTrackingTouch(SeekBar sb) { userSeekingV = false; }
+            @Override public void onStartTrackingTouch(SeekBar sb) {
+                userSeekingV = true;
+                handler.removeCallbacks(hideBars);
+            }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                userSeekingV = false;
+                showVideoBars();
+            }
         });
         vPlay.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleVideo(); }
@@ -1012,6 +1051,8 @@ public final class MediaOverlay {
         if (i < 0 || i >= videoFiles.size() || vSurface == null) return;
         pauseAudio();
         releaseVideoPlayer();
+        handler.removeCallbacks(hideBars);
+        setVideoBars(true);
         vIndex = i;
         File f = videoFiles.get(i);
         videoTitle.setText(f.getName() + "  (" + (i + 1) + "/" + videoFiles.size() + ")");
@@ -1048,6 +1089,7 @@ public final class MediaOverlay {
                     applyVolume();
                     m.start();
                     setPlayIcon(vPlay, true);
+                    showVideoBars();
                 }
             });
             mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -1055,7 +1097,10 @@ public final class MediaOverlay {
                 public void onCompletion(MediaPlayer m) {
                     if (m != vPlayer) return;
                     if (videoFiles.size() > 1) stepVideo(1);
-                    else setPlayIcon(vPlay, false);
+                    else {
+                        setPlayIcon(vPlay, false);
+                        showVideoBars();
+                    }
                 }
             });
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -1097,6 +1142,22 @@ public final class MediaOverlay {
                 setPlayIcon(vPlay, true);
             }
         } catch (Throwable ignored) { }
+        showVideoBars();
+    }
+
+    private void setVideoBars(boolean show) {
+        int vis = show ? View.VISIBLE : View.GONE;
+        if (videoNav != null) videoNav.setVisibility(vis);
+        if (videoCtl != null) videoCtl.setVisibility(vis);
+    }
+
+    /** Shows the title bar and controls, and hides them again after a moment while the video plays. */
+    private void showVideoBars() {
+        setVideoBars(true);
+        handler.removeCallbacks(hideBars);
+        try {
+            if (vPlayer != null && vPrepared && vPlayer.isPlaying()) handler.postDelayed(hideBars, 2500);
+        } catch (Throwable ignored) { }
     }
 
     private void pauseVideo() {
@@ -1128,6 +1189,8 @@ public final class MediaOverlay {
 
     private void closeVideo() {
         pendingVideo = -1;
+        handler.removeCallbacks(hideBars);
+        setVideoBars(true);
         releaseVideoPlayer();
         if (videoLayer != null) videoLayer.setVisibility(View.GONE);
     }
@@ -1148,9 +1211,15 @@ public final class MediaOverlay {
     /** Small vector icons drawn with Canvas, so they look the same on every phone. */
     private static final class Icon extends View {
         static final int GRIP = 0, PREV = 1, NEXT = 2, PLAY = 3, PAUSE = 4, CLOSE = 5, RESIZE = 6,
-                REFRESH = 7, LIST = 8, GO = 9, VOL = 10, MEDIA = 11, NOTE = 12;
+                REFRESH = 7, LIST = 8, GO = 9, VOL = 10, MEDIA = 11, NOTE = 12, EQ = 13;
 
         private int type;
+        private int tint = Color.WHITE;
+        private boolean ring, animating;
+        private float angle;
+        private Shader sweep;
+        private final Matrix sweepMatrix = new Matrix();
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF rect = new RectF();
@@ -1159,6 +1228,47 @@ public final class MediaOverlay {
             super(c);
             this.type = type;
             setClickable(true);
+        }
+
+        void setTint(int color) {
+            tint = color;
+            invalidate();
+        }
+
+        void setRing(boolean r) {
+            ring = r;
+            invalidate();
+        }
+
+        void setAnimating(boolean a) {
+            if (a == animating) return;
+            animating = a;
+            invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            super.onSizeChanged(w, h, ow, oh);
+            sweep = new SweepGradient(w / 2f, h / 2f,
+                    new int[] {0xFF8E44AD, 0xFF3498DB, 0xFF1ABC9C, 0xFFF39C12, 0xFF8E44AD}, null);
+        }
+
+        private void drawRing(Canvas c, float w, float h) {
+            float d = getResources().getDisplayMetrics().density;
+            float width = (animating ? 2.5f : 1.5f) * d;
+            float r = Math.min(w, h) / 2f - width / 2f - 0.5f * d;
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(width);
+            if (animating && sweep != null) {
+                angle = (angle + 6f) % 360f;
+                sweepMatrix.setRotate(angle, w / 2f, h / 2f);
+                sweep.setLocalMatrix(sweepMatrix);
+                ringPaint.setShader(sweep);
+            } else {
+                ringPaint.setShader(null);
+                ringPaint.setColor((tint & 0x00FFFFFF) == 0 ? 0x33000000 : 0x66FFFFFF);
+            }
+            c.drawCircle(w / 2f, h / 2f, r, ringPaint);
         }
 
         void setType(int t) {
@@ -1193,11 +1303,12 @@ public final class MediaOverlay {
             float w = getWidth(), h = getHeight();
             float size = Math.min(w, h);
             if (size <= 0) return;
+            if (ring) drawRing(c, w, h);
             c.save();
             c.translate((w - size) / 2f, (h - size) / 2f);
             c.scale(size / 24f, size / 24f);
 
-            p.setColor(Color.WHITE);
+            p.setColor(tint);
             p.setAlpha(isPressed() ? 110 : 255);
             p.setStrokeCap(Paint.Cap.ROUND);
             p.setStrokeJoin(Paint.Join.ROUND);
@@ -1289,10 +1400,71 @@ public final class MediaOverlay {
                     line(c, 11.5f, 16.5f, 11.5f, 6);
                     line(c, 11.5f, 6, 17.5f, 8.5f);
                     break;
+                case EQ: {
+                    // four bouncing bars, like a music equalizer
+                    p.setStyle(Paint.Style.FILL);
+                    double t = System.nanoTime() / 1.0e9;
+                    for (int i = 0; i < 4; i++) {
+                        double wave = 0.5 + 0.5 * Math.sin(t * (4.0 + i * 1.7) + i * 1.9);
+                        float bh = 3f + 10f * (float) wave;
+                        float bx = 5.4f + i * 3.7f;
+                        rect.set(bx, 18f - bh, bx + 2.3f, 18f);
+                        c.drawRoundRect(rect, 1.1f, 1.1f, p);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
             c.restore();
+            if ((ring && animating) || type == EQ) postInvalidateDelayed(33);
+        }
+    }
+
+    /** Animated rounded outline drawn over the window while media plays. */
+    private static final class Glow extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private final Matrix mx = new Matrix();
+        private final float stroke, radius;
+        private Shader sweep;
+        private float angle;
+        private boolean animating;
+
+        Glow(Context c, float density) {
+            super(c);
+            stroke = 2.5f * density;
+            radius = 8f * density;
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(stroke);
+            setClickable(false);
+            setFocusable(false);
+        }
+
+        void setAnimating(boolean a) {
+            if (a == animating) return;
+            animating = a;
+            invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            super.onSizeChanged(w, h, ow, oh);
+            sweep = new SweepGradient(w / 2f, h / 2f,
+                    new int[] {0xFF8E44AD, 0xFF3498DB, 0xFF1ABC9C, 0xFFF39C12, 0xFF8E44AD}, null);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            if (!animating || sweep == null) return;
+            angle = (angle + 6f) % 360f;
+            mx.setRotate(angle, getWidth() / 2f, getHeight() / 2f);
+            sweep.setLocalMatrix(mx);
+            p.setShader(sweep);
+            float half = stroke / 2f;
+            r.set(half, half, getWidth() - half, getHeight() - half);
+            c.drawRoundRect(r, radius, radius, p);
+            postInvalidateDelayed(33);
         }
     }
 
